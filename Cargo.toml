@@ -2,7 +2,10 @@
 name = "meow-provider"
 version = "0.1.0"
 edition = "2024"
-description = "Local inference engine manager: launch engines, unified API key gateway, port management and request monitoring"
+description = "Run local LLM engines behind one OpenAI/Anthropic-compatible endpoint, with API keys and a request log"
+license = "MIT"
+repository = "https://github.com/Slaviaaa2/MeowProvider"
+rust-version = "1.92"
 
 [dependencies]
 gpui-kit = "0.12"
