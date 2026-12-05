@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MeowProvider
+GenericName=Inference Engine Manager
+Comment=Launch local inference engines behind one API key, one port and one request log
+Exec=meow-provider
+Icon=meow-provider
+Terminal=false
+Categories=Development;
+Keywords=llm;llama.cpp;strata;vllm;ollama;gateway;proxy;
+StartupWMClass=meow-provider

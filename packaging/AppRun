@@ -1,0 +1,9 @@
+#!/bin/sh
+# MeowProvider AppImage entry point.
+HERE="$(dirname "$(readlink -f "$0")")"
+# Engines launched by the app get the caller's original library path back (see supervisor.rs).
+export MEOW_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}"
+if [ -n "$(ls -A "$HERE/usr/lib" 2>/dev/null)" ]; then
+    export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+exec "$HERE/usr/bin/meow-provider" "$@"
