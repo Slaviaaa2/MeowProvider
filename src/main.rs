@@ -9,6 +9,7 @@ mod service;
 mod state;
 mod supervisor;
 mod ui;
+mod version;
 
 use std::time::Duration;
 

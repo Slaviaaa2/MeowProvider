@@ -23,6 +23,7 @@ use crate::{
     gateway::Gateway,
     state::{EngineStatus, GatewayStatus, GpuInfo, LogLine, MAX_LOG_LINES, RequestRecord, Shared},
     supervisor::Supervisor,
+    version::Build,
 };
 
 /// Bumped whenever the wire format changes incompatibly.
@@ -31,7 +32,11 @@ pub const PROTO: u32 = 1;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    Hello,
+    /// `build` identifies the client; services from before it existed ignore the field.
+    Hello {
+        #[serde(default)]
+        build: Option<Build>,
+    },
     Sync(SyncCursor),
     Start { id: String },
     Stop { id: String },
@@ -58,12 +63,26 @@ pub enum Response {
 pub struct ServiceInfo {
     pub proto: u32,
     pub version: String,
+    /// Absent from services built before builds were stamped.
+    #[serde(default)]
+    pub build: Build,
     pub pid: u32,
     /// The build the service runs (AppImage or binary path).
     pub exe: String,
     pub uptime_secs: u64,
     /// Supervised by the systemd user unit (vs. a detached process).
     pub systemd: bool,
+}
+
+impl ServiceInfo {
+    /// The build label, also for services from before builds were stamped.
+    pub fn build_label(&self) -> String {
+        if self.build.version.is_empty() {
+            Build { version: self.version.clone(), ..Build::default() }.label()
+        } else {
+            self.build.label()
+        }
+    }
 }
 
 /// What the client already has.
@@ -209,19 +228,13 @@ pub struct Service {
 }
 
 impl Service {
-    fn handle(&self, req: Request) -> Response {
+    /// `client` is the build the connection said hello with.
+    fn handle(&self, req: Request, client: &mut Option<Build>) -> Response {
         match req {
-            Request::Hello => Response::Hello(ServiceInfo {
-                proto: PROTO,
-                version: env!("CARGO_PKG_VERSION").into(),
-                pid: std::process::id(),
-                exe: crate::desktop::launch_target()
-                    .or_else(|| std::env::current_exe().ok())
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-                uptime_secs: self.started.elapsed().as_secs(),
-                systemd: crate::service::under_systemd(),
-            }),
+            Request::Hello { build } => {
+                *client = build;
+                Response::Hello(self.info())
+            }
             Request::Sync(cur) => {
                 if cur.version == self.shared.version() && cur.version != 0 {
                     Response::Unchanged
@@ -251,6 +264,16 @@ impl Service {
                 Response::Ok
             }
             Request::SetConfig { config } => {
+                let ours = Build::current();
+                if client.as_ref() != Some(&ours) {
+                    let theirs = client.as_ref().map_or_else(|| "an older build".to_string(), Build::label);
+                    return Response::Error {
+                        message: format!(
+                            "Not saved: this window is {theirs} but the service runs {}. Open the newest MeowProvider and update the service.",
+                            ours.label()
+                        ),
+                    };
+                }
                 *self.shared.config.write() = config;
                 self.shared.config_changed();
                 match self.shared.config.read().save() {
@@ -273,6 +296,21 @@ impl Service {
         }
     }
 
+    fn info(&self) -> ServiceInfo {
+        ServiceInfo {
+            proto: PROTO,
+            version: env!("CARGO_PKG_VERSION").into(),
+            build: Build::current(),
+            pid: std::process::id(),
+            exe: crate::desktop::launch_target()
+                .or_else(|| std::env::current_exe().ok())
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            uptime_secs: self.started.elapsed().as_secs(),
+            systemd: crate::service::under_systemd(),
+        }
+    }
+
     /// Accepts control connections until the task is dropped.
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {
         loop {
@@ -284,9 +322,10 @@ impl Service {
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
                 let mut lines = BufReader::new(read).lines();
+                let mut client = None;
                 while let Ok(Some(line)) = lines.next_line().await {
                     let resp = match serde_json::from_str::<Request>(&line) {
-                        Ok(req) => this.handle(req),
+                        Ok(req) => this.handle(req, &mut client),
                         Err(err) => Response::Error { message: format!("bad request: {err}") },
                     };
                     let mut out = serde_json::to_vec(&resp).unwrap_or_default();
@@ -480,6 +519,31 @@ mod tests {
         src.bump();
         sync(&src, &mirror, &mut cur);
         assert!(mirror.engines.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refuses_config_from_a_different_build() {
+        let shared = Shared::new(AppConfig::default());
+        let sup = Supervisor::new(shared.clone(), tokio::runtime::Handle::current());
+        let service = Service {
+            gw: Gateway::new(shared.clone(), sup.clone(), tokio::runtime::Handle::current()),
+            shared,
+            sup,
+            started: Instant::now(),
+            shutdown: Arc::new(Notify::new()),
+        };
+        let set = || Request::SetConfig { config: AppConfig::default() };
+        let mut client = None;
+        // An old window says hello without a build: it must not overwrite settings it does not know.
+        let hello: Request = serde_json::from_str(r#"{"op":"hello"}"#).unwrap();
+        let Response::Hello(info) = service.handle(hello, &mut client) else { panic!() };
+        assert_eq!(info.build, Build::current());
+        assert!(matches!(service.handle(set(), &mut client), Response::Error { .. }));
+
+        let older = Build { time: 1, ..Build::current() };
+        service.handle(Request::Hello { build: Some(older) }, &mut client);
+        assert!(matches!(service.handle(set(), &mut client), Response::Error { .. }));
+        // (The matching-build path saves to the real config file, so it is not exercised here.)
     }
 
     #[test]

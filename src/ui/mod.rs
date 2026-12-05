@@ -25,13 +25,14 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::{
-    client::Backend,
+    client::{Backend, can_update},
     config::ThemeChoice,
     ports::ListenSocket,
     state::{RequestSummary, Shared},
+    version::{Build, Relation},
 };
 use engine_form::EngineForm;
-use settings::SettingsInputs;
+use settings::{KeyConfirm, SettingsInputs};
 use theme::{FONT_MONO, FONT_SANS, Palette, palette};
 use widgets::*;
 
@@ -84,6 +85,9 @@ pub struct AppView {
     pub settings: SettingsInputs,
     pub revealed_keys: HashSet<String>,
     pub key_revealed_overview: bool,
+    /// Key being renamed / given a custom value.
+    pub key_edit: Option<String>,
+    pub key_confirm: Option<(String, KeyConfirm)>,
 
     /// Keeps keyboard focus inside the window so Ctrl+C reaches the text-selection copy.
     focus: FocusHandle,
@@ -148,6 +152,8 @@ impl AppView {
             settings,
             revealed_keys: HashSet::new(),
             key_revealed_overview: false,
+            key_edit: None,
+            key_confirm: None,
             focus,
             _subs: subs,
         }
@@ -200,6 +206,8 @@ impl AppView {
         let svc = self.backend.state();
         if !svc.connected {
             window.push_notification("The service is not running — change not saved", cx);
+        } else if !svc.config_writable() {
+            window.push_notification("Not saved — the service runs a different build. Update it first.", cx);
         }
         self.backend.set_config(self.shared.config.read().clone());
         self.shared.bump();
@@ -254,7 +262,7 @@ impl AppView {
                                 .text_color(p.fg)
                                 .child("MeowProvider"),
                         )
-                        .child(div().text_size(px(12.)).text_color(p.faint).child(env!("CARGO_PKG_VERSION"))),
+                        .child(div().text_size(px(12.)).text_color(p.faint).child(Build::current().label())),
                 )
                 .child(
                     button("theme-toggle")
@@ -305,6 +313,81 @@ impl AppView {
                 )
             })
             .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
+    }
+
+    /// A strip above every page while the service and this window run different builds.
+    fn render_update_banner(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let svc = self.backend.state();
+        if svc.busy.is_some() || !svc.connected {
+            return None;
+        }
+        let ours = Build::current().label();
+        let svc_build = svc.info.as_ref().map(|i| i.build_label()).unwrap_or_default();
+        let running = self.shared.engines.lock().values().filter(|e| e.status.is_active()).count();
+        let (color, title, desc, action) = match svc.relation? {
+            Relation::Same => {
+                svc.updated_at.filter(|t| t.elapsed() < Duration::from_secs(10))?;
+                (p.green, "Service updated".to_string(), format!("Now running {ours}."), false)
+            }
+            Relation::ServiceOlder if can_update() => (
+                p.amber,
+                "The service runs an older build".to_string(),
+                format!(
+                    "Service {svc_build} → this window {ours}. Updating restarts the gateway{}. Settings are read-only until then.",
+                    match running {
+                        0 => String::new(),
+                        1 => "; the running engine starts again".into(),
+                        n => format!("; the {n} running engines start again"),
+                    }
+                ),
+                true,
+            ),
+            Relation::ServiceOlder => (
+                p.amber,
+                "The service runs a different build".to_string(),
+                format!("Service {svc_build}, this development build {ours} does not install itself. Settings are read-only."),
+                false,
+            ),
+            Relation::ServiceNewer => (
+                p.amber,
+                "This window is older than the service".to_string(),
+                format!("Service {svc_build}, this window {ours}. Open the newest MeowProvider; settings are read-only here."),
+                false,
+            ),
+        };
+        Some(
+            h_flex()
+                .id("update-banner")
+                .px_6()
+                .py_2p5()
+                .gap_3()
+                .items_center()
+                .border_b_1()
+                .border_color(p.border)
+                .bg(p.surface)
+                .child(dot(color))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(sel("banner-title", title)))
+                        .child(div().text_size(px(12.)).text_color(p.muted).child(sel("banner-desc", desc))),
+                )
+                .when(action, |d| {
+                    d.child(
+                        button("banner-update")
+                            .primary()
+                            .small()
+                            .icon(Lucide::CircleArrowUp)
+                            .label("Update service")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.backend.restart_service();
+                                cx.notify();
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     fn render_sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -440,6 +523,7 @@ impl Render for AppView {
             Page::Ports => self.render_ports(&p, window, cx).into_any_element(),
             Page::Settings => self.render_settings(&p, window, cx).into_any_element(),
         };
+        let banner = self.render_update_banner(&p, cx);
         v_flex()
             .track_focus(&self.focus)
             .size_full()
@@ -454,7 +538,15 @@ impl Render for AppView {
                     .min_h_0()
                     .w_full()
                     .child(self.render_sidebar(&p, cx))
-                    .child(div().flex_1().min_w_0().h_full().bg(cx.theme().background).child(content)),
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .bg(cx.theme().background)
+                            .children(banner)
+                            .child(div().flex_1().min_h_0().child(content)),
+                    ),
             )
     }
 }

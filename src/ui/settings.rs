@@ -5,17 +5,29 @@ use gpui_kit::component::{
     Sizable as _, WindowExt as _,
     button::ButtonVariants as _,
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputState, Textarea, TextareaState},
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{AppView, page_body, scroll_page, theme, theme::FONT_MONO, theme::Palette, widgets::*};
+use super::{AppView, Page, page_body, scroll_page, theme, theme::FONT_MONO, theme::Palette, widgets::*};
 use crate::{
-    config::{ApiKey, ThemeChoice, config_path, data_dir},
+    client::can_update,
+    config::{
+        ApiKey, AppConfig, KeyCharset, KeyFormat, PathsConfig, START_TIMEOUT_RANGE, STOP_GRACE_RANGE, ThemeChoice,
+        config_path,
+    },
     state::Shared,
+    version::{Build, Relation},
 };
+
+/// A key action waiting for its second click.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyConfirm {
+    Regenerate,
+    Delete,
+}
 
 pub struct SettingsInputs {
     pub host: Entity<InputState>,
@@ -25,11 +37,32 @@ pub struct SettingsInputs {
     pub range_start: Entity<InputState>,
     pub range_end: Entity<InputState>,
     pub new_key_name: Entity<InputState>,
+    pub new_key_value: Entity<InputState>,
+    pub key_edit_name: Entity<InputState>,
+    pub key_edit_value: Entity<InputState>,
+    pub key_prefix: Entity<InputState>,
+    pub key_length: Entity<InputState>,
+    pub model_dirs: Entity<TextareaState>,
+    pub bin_dirs: Entity<TextareaState>,
+    pub request_log: Entity<InputState>,
+    pub stop_grace: Entity<InputState>,
+    pub start_timeout: Entity<InputState>,
+}
+
+fn lines(state: &Entity<TextareaState>, cx: &App) -> Vec<String> {
+    state.read(cx).value().lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
 }
 
 impl SettingsInputs {
     pub fn new(shared: &Arc<Shared>, window: &mut Window, cx: &mut Context<AppView>) -> Self {
         let cfg = shared.config.read().clone();
+        let key_edit_value = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Value"));
+        let mut area = |v: &[String], ph: &str| {
+            let (v, ph) = (v.join("\n"), ph.to_string());
+            cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).placeholder(ph).default_value(v))
+        };
+        let model_dirs = area(&cfg.paths.model_dirs, "~/models");
+        let bin_dirs = area(&cfg.paths.bin_dirs, "~/llama.cpp/build/bin");
         let mut mk = |v: String, ph: &str| {
             let ph = ph.to_string();
             cx.new(|cx| InputState::new(window, cx).placeholder(ph).default_value(v))
@@ -41,7 +74,17 @@ impl SettingsInputs {
             max_records: mk(cfg.gateway.max_records.to_string(), "1000"),
             range_start: mk(cfg.port_range_start.to_string(), "18000"),
             range_end: mk(cfg.port_range_end.to_string(), "18999"),
-            new_key_name: mk(String::new(), "Key name, e.g. open-webui"),
+            new_key_name: mk(String::new(), "Name, e.g. open-webui"),
+            new_key_value: mk(String::new(), "Value — empty = generate"),
+            key_edit_name: mk(String::new(), "Name"),
+            key_edit_value,
+            key_prefix: mk(cfg.key_format.prefix.clone(), "none"),
+            key_length: mk(cfg.key_format.length.to_string(), "40"),
+            model_dirs,
+            bin_dirs,
+            request_log: mk(cfg.paths.request_log.clone(), &PathsConfig::default_request_log().display().to_string()),
+            stop_grace: mk(cfg.stop_grace_secs.to_string(), "15"),
+            start_timeout: mk(cfg.start_timeout_secs.to_string(), "900"),
         }
     }
 }
@@ -242,130 +285,20 @@ impl AppView {
                     this.save_config(w, cx);
                     cx.notify();
                 })),
+            ))
+            .child(setting_row(
+                p,
+                "Start on demand & idle stop",
+                "Set per engine: Engines → Edit → Start on demand, then Idle stop (minutes). The engine stops after that long without requests and starts again on the next one.",
+                button("open-engines")
+                    .small()
+                    .outline()
+                    .icon(Lucide::Layers)
+                    .label("Open Engines")
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::Engines, cx))),
             ));
 
-        // Keys
-        let mut keys = section(p, "API keys", "Issue a key per client, revoke any time. Engines never see these.");
-        for (i, k) in cfg.keys.iter().enumerate() {
-            let revealed = self.revealed_keys.contains(&k.id);
-            let (id_reveal, id_toggle, id_del, key_copy) = (k.id.clone(), k.id.clone(), k.id.clone(), k.key.clone());
-            keys = keys.child(
-                h_flex()
-                    .px_5()
-                    .py_3()
-                    .gap_4()
-                    .items_center()
-                    .border_t_1()
-                    .border_color(p.border)
-                    .child(
-                        switch(("key-enabled", i)).small().checked(k.enabled).on_click(cx.listener(
-                            move |this, v: &bool, w, cx| {
-                                if let Some(k) = this.shared.config.write().keys.iter_mut().find(|k| k.id == id_toggle) {
-                                    k.enabled = *v;
-                                }
-                                this.save_config(w, cx);
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(sel(("key-name", i), k.name.clone())),
-                                    )
-                                    .child(
-                                        div().text_size(px(11.5)).text_color(p.faint).child(sel(
-                                            ("key-created", i),
-                                            chrono::DateTime::from_timestamp(k.created, 0)
-                                                .map(|d| format!("created {}", d.with_timezone(&chrono::Local).format("%Y-%m-%d")))
-                                                .unwrap_or_default(),
-                                        )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(12.))
-                                    .text_color(if k.enabled { p.fg_2 } else { p.faint })
-                                    .truncate()
-                                    .child(sel(("key-value", i), if revealed { k.key.clone() } else { mask_key(&k.key) })),
-                            ),
-                    )
-                    .child(
-                        button(("key-reveal", i))
-                            .ghost()
-                            .xsmall()
-                            .icon(if revealed { Lucide::EyeOff } else { Lucide::Eye })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.revealed_keys.remove(&id_reveal) {
-                                    this.revealed_keys.insert(id_reveal.clone());
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        button(("key-copy", i))
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::Copy)
-                            .on_click(cx.listener(move |this, _, w, cx| this.copy(key_copy.clone(), "API key", w, cx))),
-                    )
-                    .child(
-                        button(("key-del", i))
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::Trash)
-                            .tooltip("Revoke and delete")
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.shared.config.write().keys.retain(|k| k.id != id_del);
-                                this.save_config(w, cx);
-                                w.push_notification("Key deleted", cx);
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        keys = keys.child(
-            h_flex()
-                .px_5()
-                .py_3()
-                .gap_2()
-                .border_t_1()
-                .border_color(p.border)
-                .bg(p.surface_2)
-                .child(div().flex_1().child(Input::new(&self.settings.new_key_name).small()))
-                .child(
-                    button("key-add")
-                        .primary()
-                        .small()
-                        .icon(Lucide::Plus)
-                        .label("Generate key")
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            let name = this.settings.new_key_name.read(cx).value().trim().to_string();
-                            let key = ApiKey {
-                                name: if name.is_empty() { format!("key-{}", this.shared.config.read().keys.len() + 1) } else { name },
-                                ..Default::default()
-                            };
-                            let (id, secret) = (key.id.clone(), key.key.clone());
-                            this.shared.config.write().keys.push(key);
-                            this.save_config(w, cx);
-                            this.revealed_keys.insert(id);
-                            this.settings.new_key_name.update(cx, |s, cx| s.set_value(String::new(), w, cx));
-                            this.copy(secret, "New key", w, cx);
-                            cx.notify();
-                        })),
-                ),
-        );
+        let keys = self.render_keys_section(p, &cfg, cx);
 
         // Capture
         let capture = section(p, "Request log", "What the gateway records about each request.")
@@ -412,7 +345,7 @@ impl AppView {
             .child(setting_row(
                 p,
                 "Write to disk",
-                &format!("Append every finished request to {}", data_dir().join("requests.jsonl").display()),
+                &format!("Append every finished request to {}", cfg.paths.request_log_path().display()),
                 switch("sw-persist").checked(cfg.gateway.persist_log).on_click(cx.listener(|this, v: &bool, w, cx| {
                     this.shared.config.write().gateway.persist_log = *v;
                     this.save_config(w, cx);
@@ -421,7 +354,7 @@ impl AppView {
             ));
 
         // Ports
-        let ports = section(p, "Engine ports", "Range used when an engine has no fixed port.").child(setting_row(
+        let ports = section(p, "Engines", "Defaults for every engine.").child(setting_row(
             p,
             "Auto-assign range",
             "Ports already listening are skipped.",
@@ -451,7 +384,48 @@ impl AppView {
                             }
                         })),
                 ),
+        ))
+        .child(setting_row(
+            p,
+            "Timeouts (seconds)",
+            "Stop grace: SIGTERM to SIGKILL when stopping. Start: how long a request waits for an on-demand engine to be ready.",
+            h_flex()
+                .gap_2()
+                .child(div().w(px(70.)).child(Input::new(&self.settings.stop_grace).small()))
+                .child(div().w(px(80.)).child(Input::new(&self.settings.start_timeout).small()))
+                .child(
+                    button("apply-timeouts")
+                        .small()
+                        .outline()
+                        .label("Apply")
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            let grace = Self::read_num::<u64>(&this.settings.stop_grace, cx);
+                            let start = Self::read_num::<u64>(&this.settings.start_timeout, cx);
+                            match (grace, start) {
+                                (Some(g), Some(s)) if STOP_GRACE_RANGE.contains(&g) && START_TIMEOUT_RANGE.contains(&s) => {
+                                    let mut c = this.shared.config.write();
+                                    c.stop_grace_secs = g;
+                                    c.start_timeout_secs = s;
+                                    drop(c);
+                                    this.save_config(w, cx);
+                                    w.push_notification("Timeouts updated", cx);
+                                }
+                                _ => w.push_notification(
+                                    format!(
+                                        "Stop grace {}–{} s, start timeout {}–{} s",
+                                        STOP_GRACE_RANGE.start(),
+                                        STOP_GRACE_RANGE.end(),
+                                        START_TIMEOUT_RANGE.start(),
+                                        START_TIMEOUT_RANGE.end()
+                                    ),
+                                    cx,
+                                ),
+                            }
+                        })),
+                ),
         ));
+
+        let paths = self.render_paths_section(p, cx);
 
         // Appearance
         let mut seg = h_flex().p_0p5().gap_0p5().rounded(px(9.)).bg(p.hover);
@@ -515,6 +489,7 @@ impl AppView {
                 .child(keys)
                 .child(capture)
                 .child(ports)
+                .child(paths)
                 .child(appearance)
                 .child(about),
         )
@@ -545,7 +520,7 @@ impl AppView {
                         .outline()
                         .icon(Lucide::RotateCw)
                         .label("Restart")
-                        .tooltip("Stops every engine, then starts the newest build")
+                        .tooltip("Restarts on the newest build; engines that were running start again")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.backend.restart_service();
                             cx.notify();
@@ -584,18 +559,33 @@ impl AppView {
         )
         .child(setting_row(p, "Status", &status, controls));
         if let Some(info) = svc.info.as_ref().filter(|_| svc.connected) {
-            let outdated = crate::service::is_outdated(info.pid);
-            let desc = if outdated {
-                format!("{} (v{}) — a newer build is installed; restart to switch", info.exe, info.version)
-            } else {
-                format!("{} (v{})", info.exe, info.version)
+            let (svc_build, ours) = (info.build_label(), Build::current().label());
+            let (desc, control) = match svc.relation {
+                Some(Relation::Same) => (format!("{svc_build} · {}", info.exe), pill(p, "Up to date", p.green).into_any_element()),
+                Some(Relation::ServiceOlder) if can_update() => (
+                    format!("Service runs {svc_build} · this window is {ours}"),
+                    button("svc-update")
+                        .small()
+                        .primary()
+                        .icon(Lucide::CircleArrowUp)
+                        .label("Update")
+                        .tooltip("Restarts the service on this build; running engines start again")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.backend.restart_service();
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ),
+                Some(Relation::ServiceOlder) => (
+                    format!("Service runs {svc_build} · this development build ({ours}) does not install itself"),
+                    pill(p, "Different build", p.amber).into_any_element(),
+                ),
+                _ => (
+                    format!("Service runs {svc_build}, newer than this window ({ours}). Open the newest MeowProvider."),
+                    pill(p, "Window is older", p.amber).into_any_element(),
+                ),
             };
-            section = section.child(setting_row(
-                p,
-                "Build",
-                &desc,
-                if outdated { pill(p, "Update on restart", p.amber) } else { div() },
-            ));
+            section = section.child(setting_row(p, "Build", &desc, control));
         }
         if let Some(err) = svc.error {
             section = section.child(
@@ -610,5 +600,443 @@ impl AppView {
             );
         }
         section
+    }
+}
+
+impl AppView {
+    fn render_keys_section(&self, p: &Palette, cfg: &AppConfig, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut keys = section(p, "API keys", "Issue a key per client, revoke any time. Engines never see these.");
+        for (i, k) in cfg.keys.iter().enumerate() {
+            if self.key_edit.as_deref() == Some(k.id.as_str()) {
+                keys = keys.child(self.render_key_editor(p, &k.id, cx));
+                continue;
+            }
+            let revealed = self.revealed_keys.contains(&k.id);
+            let confirm = self.key_confirm.as_ref().filter(|(id, _)| *id == k.id).map(|(_, c)| *c);
+            let id = k.id.clone();
+            let key_copy = k.key.clone();
+            let regen = if confirm == Some(KeyConfirm::Regenerate) {
+                let id = id.clone();
+                button(("key-regen-confirm", i))
+                    .danger()
+                    .xsmall()
+                    .icon(Lucide::RefreshCw)
+                    .label("Replace value")
+                    .tooltip("Clients using the old value stop working")
+                    .on_click(cx.listener(move |this, _, w, cx| this.regenerate_key(&id, w, cx)))
+            } else {
+                let id = id.clone();
+                button(("key-regen", i))
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::RefreshCw)
+                    .tooltip("Regenerate value")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.key_confirm = Some((id.clone(), KeyConfirm::Regenerate));
+                        cx.notify();
+                    }))
+            };
+            let delete = if confirm == Some(KeyConfirm::Delete) {
+                let id = id.clone();
+                button(("key-del-confirm", i))
+                    .danger()
+                    .xsmall()
+                    .icon(Lucide::Trash)
+                    .label("Delete key")
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.key_confirm = None;
+                        this.shared.config.write().keys.retain(|k| k.id != id);
+                        this.save_config(w, cx);
+                        w.push_notification("Key deleted", cx);
+                        cx.notify();
+                    }))
+            } else {
+                let id = id.clone();
+                button(("key-del", i))
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::Trash)
+                    .tooltip("Revoke and delete")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.key_confirm = Some((id.clone(), KeyConfirm::Delete));
+                        cx.notify();
+                    }))
+            };
+            keys = keys.child(
+                h_flex()
+                    .px_5()
+                    .py_3()
+                    .gap_4()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .child({
+                        let id = id.clone();
+                        switch(("key-enabled", i)).small().checked(k.enabled).on_click(cx.listener(
+                            move |this, v: &bool, w, cx| {
+                                if let Some(k) = this.shared.config.write().keys.iter_mut().find(|k| k.id == id) {
+                                    k.enabled = *v;
+                                }
+                                this.save_config(w, cx);
+                                cx.notify();
+                            },
+                        ))
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(sel(("key-name", i), k.name.clone())),
+                                    )
+                                    .child(
+                                        div().text_size(px(11.5)).text_color(p.faint).child(sel(
+                                            ("key-created", i),
+                                            chrono::DateTime::from_timestamp(k.created, 0)
+                                                .map(|d| format!("created {}", d.with_timezone(&chrono::Local).format("%Y-%m-%d")))
+                                                .unwrap_or_default(),
+                                        )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(12.))
+                                    .text_color(if k.enabled { p.fg_2 } else { p.faint })
+                                    .truncate()
+                                    .child(sel(("key-value", i), if revealed { k.key.clone() } else { mask_key(&k.key) })),
+                            ),
+                    )
+                    .child({
+                        let id = id.clone();
+                        button(("key-reveal", i))
+                            .ghost()
+                            .xsmall()
+                            .icon(if revealed { Lucide::EyeOff } else { Lucide::Eye })
+                            .tooltip(if revealed { "Hide" } else { "Reveal" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.revealed_keys.remove(&id) {
+                                    this.revealed_keys.insert(id.clone());
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .child(
+                        button(("key-copy", i))
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::Copy)
+                            .tooltip("Copy")
+                            .on_click(cx.listener(move |this, _, w, cx| this.copy(key_copy.clone(), "API key", w, cx))),
+                    )
+                    .child({
+                        let id = id.clone();
+                        button(("key-edit", i))
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::Pencil)
+                            .tooltip("Rename or set a value")
+                            .on_click(cx.listener(move |this, _, w, cx| this.start_key_edit(&id, w, cx)))
+                    })
+                    .child(regen)
+                    .child(delete),
+            );
+        }
+
+        let fmt = &cfg.key_format;
+        let mut seg = h_flex().p_0p5().gap_0p5().rounded(px(9.)).bg(p.hover);
+        for (i, charset) in KeyCharset::ALL.into_iter().enumerate() {
+            let active = fmt.charset == charset;
+            seg = seg.child(
+                div()
+                    .id(("key-charset", i))
+                    .h(px(28.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .when(active, |d| d.bg(p.surface).text_color(p.fg).font_weight(FontWeight::MEDIUM).border_1().border_color(p.border))
+                    .when(!active, |d| d.text_color(p.muted))
+                    .child(charset.label())
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.shared.config.write().key_format.charset = charset;
+                        this.save_config(w, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        keys.child(
+            h_flex()
+                .px_5()
+                .py_3()
+                .gap_2()
+                .border_t_1()
+                .border_color(p.border)
+                .bg(p.surface_2)
+                .child(div().w(px(200.)).child(Input::new(&self.settings.new_key_name).small()))
+                .child(div().flex_1().min_w_0().child(Input::new(&self.settings.new_key_value).small()))
+                .child(
+                    button("key-add")
+                        .primary()
+                        .small()
+                        .icon(Lucide::Plus)
+                        .label("Add key")
+                        .on_click(cx.listener(|this, _, w, cx| this.add_key(w, cx))),
+                ),
+        )
+        .child(setting_row(
+            p,
+            "Generated key format",
+            "Prefix and random length used for new and regenerated keys. Existing keys keep their value.",
+            h_flex()
+                .gap_2()
+                .child(div().w(px(110.)).child(Input::new(&self.settings.key_prefix).small()))
+                .child(div().text_color(p.faint).child("+"))
+                .child(div().w(px(64.)).child(Input::new(&self.settings.key_length).small()))
+                .child(
+                    button("apply-key-format")
+                        .small()
+                        .outline()
+                        .label("Apply")
+                        .on_click(cx.listener(|this, _, w, cx| this.apply_key_format(w, cx))),
+                ),
+        ))
+        .child(setting_row(
+            p,
+            "Characters",
+            &format!("e.g. {} · {} random characters · ~{} bits", fmt.example(), fmt.length, fmt.bits()),
+            seg,
+        ))
+    }
+
+    fn render_key_editor(&self, p: &Palette, id: &str, cx: &mut Context<Self>) -> Div {
+        let id = id.to_string();
+        v_flex()
+            .px_5()
+            .py_4()
+            .gap_3()
+            .border_t_1()
+            .border_color(p.border)
+            .bg(p.surface_2)
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .w(px(200.))
+                            .child(field_label(p, "Name", None))
+                            .child(Input::new(&self.settings.key_edit_name).small()),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(field_label(p, "Value", Some("what clients send as Bearer token or x-api-key")))
+                            .child(Input::new(&self.settings.key_edit_value).small().mask_toggle()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(button("key-edit-cancel").ghost().small().label("Cancel").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.key_edit = None;
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        button("key-edit-save")
+                            .primary()
+                            .small()
+                            .icon(Lucide::Check)
+                            .label("Save")
+                            .on_click(cx.listener(move |this, _, w, cx| this.save_key_edit(&id, w, cx))),
+                    ),
+            )
+    }
+
+    fn start_key_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.shared.config.read().keys.iter().find(|k| k.id == id).cloned() else {
+            return;
+        };
+        self.settings.key_edit_name.update(cx, |s, cx| s.set_value(key.name, window, cx));
+        self.settings.key_edit_value.update(cx, |s, cx| s.set_value(key.key, window, cx));
+        self.key_edit = Some(id.to_string());
+        self.key_confirm = None;
+        cx.notify();
+    }
+
+    fn save_key_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.settings.key_edit_name.read(cx).value().trim().to_string();
+        let value = self.settings.key_edit_value.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            window.push_notification("Give the key a name", cx);
+            return;
+        }
+        {
+            let mut cfg = self.shared.config.write();
+            if let Err(err) = cfg.check_key(&value, Some(id)) {
+                drop(cfg);
+                window.push_notification(err, cx);
+                return;
+            }
+            if let Some(k) = cfg.keys.iter_mut().find(|k| k.id == id) {
+                k.name = name;
+                k.key = value;
+            }
+        }
+        self.key_edit = None;
+        self.save_config(window, cx);
+        window.push_notification("Key saved", cx);
+        cx.notify();
+    }
+
+    fn regenerate_key(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.key_confirm = None;
+        let secret = {
+            let mut cfg = self.shared.config.write();
+            let value = cfg.key_format.generate();
+            let Some(k) = cfg.keys.iter_mut().find(|k| k.id == id) else { return };
+            k.key = value.clone();
+            value
+        };
+        self.save_config(window, cx);
+        self.revealed_keys.insert(id.to_string());
+        self.copy(secret, "New key value", window, cx);
+        cx.notify();
+    }
+
+    fn add_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.settings.new_key_name.read(cx).value().trim().to_string();
+        let value = self.settings.new_key_value.read(cx).value().trim().to_string();
+        let key = {
+            let cfg = self.shared.config.read();
+            let value = if value.is_empty() { cfg.key_format.generate() } else { value };
+            if let Err(err) = cfg.check_key(&value, None) {
+                drop(cfg);
+                window.push_notification(err, cx);
+                return;
+            }
+            ApiKey {
+                name: if name.is_empty() { format!("key-{}", cfg.keys.len() + 1) } else { name },
+                key: value,
+                ..Default::default()
+            }
+        };
+        let (id, secret) = (key.id.clone(), key.key.clone());
+        self.shared.config.write().keys.push(key);
+        self.save_config(window, cx);
+        self.revealed_keys.insert(id);
+        for input in [&self.settings.new_key_name, &self.settings.new_key_value] {
+            input.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        }
+        self.copy(secret, "New key", window, cx);
+        cx.notify();
+    }
+
+    fn apply_key_format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prefix = self.settings.key_prefix.read(cx).value().trim().to_string();
+        let Some(length) = Self::read_num::<usize>(&self.settings.key_length, cx) else {
+            window.push_notification("Random length must be a number", cx);
+            return;
+        };
+        let fmt = KeyFormat { prefix, length, charset: self.shared.config.read().key_format.charset };
+        if let Err(err) = fmt.validate() {
+            window.push_notification(err, cx);
+            return;
+        }
+        self.shared.config.write().key_format = fmt;
+        self.save_config(window, cx);
+        window.push_notification("Key format updated", cx);
+        cx.notify();
+    }
+}
+
+impl AppView {
+    fn render_paths_section(&self, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let apply = |id: &'static str, cx: &mut Context<Self>, f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            button(id).small().outline().label("Apply").on_click(cx.listener(move |this, _, w, cx| f(this, w, cx)))
+        };
+        section(p, "Paths", "Folders the app and its engines use. One per line; ~/ is expanded.")
+            .child(setting_row(
+                p,
+                "Model folders",
+                "Scanned for .gguf files (llama.cpp) and model folders with a config.json (vLLM, SGLang), offered as suggestions in the engine form.",
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(div().w(px(320.)).child(Textarea::new(&self.settings.model_dirs)))
+                    .child(apply("apply-model-dirs", cx, |this, w, cx| {
+                        let dirs = lines(&this.settings.model_dirs, cx);
+                        this.shared.config.write().paths.model_dirs = dirs;
+                        this.save_paths(w, cx);
+                    })),
+            ))
+            .child(setting_row(
+                p,
+                "Executable folders",
+                "Put in front of PATH for every engine — the service does not see your shell's PATH — and searched for engine executables.",
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(div().w(px(320.)).child(Textarea::new(&self.settings.bin_dirs)))
+                    .child(apply("apply-bin-dirs", cx, |this, w, cx| {
+                        let dirs = lines(&this.settings.bin_dirs, cx);
+                        this.shared.config.write().paths.bin_dirs = dirs;
+                        this.save_paths(w, cx);
+                    })),
+            ))
+            .child(setting_row(
+                p,
+                "Request log file",
+                "Where Write to disk appends finished requests. Empty = the default shown.",
+                h_flex()
+                    .gap_2()
+                    .child(div().w(px(320.)).child(Input::new(&self.settings.request_log).small()))
+                    .child(apply("apply-request-log", cx, |this, w, cx| {
+                        let path = this.settings.request_log.read(cx).value().trim().to_string();
+                        if !path.is_empty() && !(path.starts_with('/') || path.starts_with("~/")) {
+                            w.push_notification("Use an absolute path or one starting with ~/", cx);
+                            return;
+                        }
+                        this.shared.config.write().paths.request_log = path;
+                        this.save_paths(w, cx);
+                    })),
+            ))
+    }
+
+    /// Saves the paths and points out folders that do not exist (they may be on an unmounted drive).
+    fn save_paths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let missing: Vec<String> = {
+            let cfg = self.shared.config.read();
+            cfg.paths
+                .model_dirs()
+                .into_iter()
+                .chain(cfg.paths.bin_dirs())
+                .filter(|d| !d.is_dir())
+                .map(|d| d.display().to_string())
+                .collect()
+        };
+        self.save_config(window, cx);
+        if missing.is_empty() {
+            window.push_notification("Paths saved", cx);
+        } else {
+            window.push_notification(format!("Saved — not found: {}", missing.join(", ")), cx);
+        }
+        cx.notify();
     }
 }

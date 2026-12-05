@@ -16,13 +16,11 @@ use tokio::{
 use parking_lot::Mutex;
 
 use crate::{
-    config::{EngineConfig, EngineKind, parse_env, split_args},
+    config::{EngineConfig, EngineKind, expand_home, parse_env, split_args},
     ports,
     state::{EngineRuntime, EngineStatus, LogStream, Shared},
 };
 
-const STOP_GRACE: Duration = Duration::from_secs(15);
-const ON_DEMAND_TIMEOUT: Duration = Duration::from_secs(900);
 
 #[derive(Clone)]
 pub struct Supervisor {
@@ -127,13 +125,6 @@ pub fn build_command(cfg: &EngineConfig) -> CommandSpec {
         );
     }
     CommandSpec { program, args, env }
-}
-
-fn expand_home(p: &str) -> String {
-    match (p.strip_prefix("~/"), dirs::home_dir()) {
-        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
-        _ => p.to_string(),
-    }
 }
 
 /// Strips ANSI escape sequences and keeps the last carriage-return segment (progress bars).
@@ -253,12 +244,17 @@ impl Supervisor {
         }
     }
 
+    /// Longest a stop can take: the grace period, then SIGKILL.
+    fn stop_wait(&self) -> Duration {
+        self.shared.config.read().stop_grace() + Duration::from_secs(5)
+    }
+
     pub fn restart(&self, id: &str) {
         let this = self.clone();
         let id = id.to_string();
         self.rt.spawn(async move {
             this.stop(&id);
-            this.wait_inactive(&id, STOP_GRACE + Duration::from_secs(5)).await;
+            this.wait_inactive(&id, this.stop_wait()).await;
             this.start(&id);
         });
     }
@@ -350,6 +346,16 @@ impl Supervisor {
                 cmd.env("LD_LIBRARY_PATH", orig);
             }
         }
+        // The service does not see the user's shell PATH; configured folders go first. Program
+        // lookup uses this PATH too.
+        let bin_dirs = self.shared.config.read().paths.bin_dirs();
+        if !bin_dirs.is_empty() {
+            let inherited = std::env::var_os("PATH").unwrap_or_default();
+            let all = bin_dirs.into_iter().chain(std::env::split_paths(&inherited));
+            if let Ok(path) = std::env::join_paths(all) {
+                cmd.env("PATH", path);
+            }
+        }
         cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
         let workdir = expand_home(cfg.workdir.trim());
         if !workdir.is_empty() {
@@ -439,7 +445,8 @@ impl Supervisor {
                     });
                     if let (Some(c), Some(pid)) = (child.as_mut(), pid) {
                         send_group_signal(pid, libc::SIGTERM);
-                        if tokio::time::timeout(STOP_GRACE, c.wait()).await.is_err() {
+                        let grace = self.shared.config.read().stop_grace();
+                        if tokio::time::timeout(grace, c.wait()).await.is_err() {
                             self.shared.log(id, LogStream::System, "grace period over, sending SIGKILL");
                             send_group_signal(pid, libc::SIGKILL);
                             let _ = c.wait().await;
@@ -510,7 +517,7 @@ impl Supervisor {
             status => {
                 if status == EngineStatus::Stopping {
                     // E.g. an idle stop still in progress: let it finish, then start again.
-                    self.wait_inactive(id, STOP_GRACE + Duration::from_secs(5)).await;
+                    self.wait_inactive(id, self.stop_wait()).await;
                 }
                 let swap = self.shared.config.read().gateway.swap_mode;
                 if swap {
@@ -529,14 +536,14 @@ impl Supervisor {
                         self.stop(other);
                     }
                     for other in &others {
-                        self.wait_inactive(other, STOP_GRACE + Duration::from_secs(5)).await;
+                        self.wait_inactive(other, self.stop_wait()).await;
                     }
                 }
                 self.shared.log(id, LogStream::System, "on-demand start");
                 self.start_async(id).await?;
             }
         }
-        let deadline = Instant::now() + ON_DEMAND_TIMEOUT;
+        let deadline = Instant::now() + self.shared.config.read().start_timeout();
         loop {
             match self.shared.engine_status(id) {
                 EngineStatus::Ready | EngineStatus::Unhealthy => return Ok(()),
@@ -678,6 +685,45 @@ mod tests {
         ] {
             assert!(!idle_expired(&off, &rt));
         }
+    }
+
+    #[tokio::test]
+    async fn finds_executables_in_configured_folders() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("meow-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("meow-test-tool");
+        std::fs::write(&tool, "#!/bin/sh\necho \"from $0\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = crate::config::AppConfig {
+            engines: vec![EngineConfig {
+                id: "t".into(),
+                kind: EngineKind::Custom,
+                binary: "meow-test-tool".into(),
+                port: 39051,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        cfg.paths.bin_dirs = vec![dir.display().to_string()];
+        let shared = Shared::new(cfg);
+        let sup = Supervisor::new(shared.clone(), Handle::current());
+        // A fork in a parallel test can briefly hold the fresh file open (ETXTBSY): retry.
+        let mut started = Err(String::new());
+        for _ in 0..20 {
+            started = sup.start_async("t").await;
+            if started.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        started.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let logs: Vec<String> = shared.engines.lock()["t"].logs.iter().map(|l| l.text.clone()).collect();
+        assert!(logs.iter().any(|l| l.contains("meow-test-tool")), "{logs:?}");
+        sup.stop("t");
+        sup.wait_inactive("t", Duration::from_secs(5)).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

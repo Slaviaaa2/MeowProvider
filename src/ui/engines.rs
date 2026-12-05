@@ -29,25 +29,32 @@ const LOG_ROW_H: f32 = 20.;
 impl AppView {
     pub fn open_new_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_delete = None;
-        self.form = Some(EngineForm::new(None, None, window, cx));
+        let paths = self.shared.config.read().paths.clone();
+        self.form = Some(EngineForm::new(None, None, paths, window, cx));
         cx.notify();
     }
 
     fn open_edit_form(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let cfg = self.shared.config.read().engine(id).cloned();
+        let (cfg, paths) = {
+            let c = self.shared.config.read();
+            (c.engine(id).cloned(), c.paths.clone())
+        };
         if let Some(e) = cfg {
-            self.form = Some(EngineForm::new(Some(&e), Some(e.id.clone()), window, cx));
+            self.form = Some(EngineForm::new(Some(&e), Some(e.id.clone()), paths, window, cx));
             cx.notify();
         }
     }
 
     fn duplicate_engine(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let cfg = self.shared.config.read().engine(id).cloned();
+        let (cfg, paths) = {
+            let c = self.shared.config.read();
+            (c.engine(id).cloned(), c.paths.clone())
+        };
         if let Some(mut e) = cfg {
             e.name = format!("{} copy", e.name);
             e.port = 0;
             e.autostart = false;
-            self.form = Some(EngineForm::new(Some(&e), None, window, cx));
+            self.form = Some(EngineForm::new(Some(&e), None, paths, window, cx));
             cx.notify();
         }
     }
@@ -439,7 +446,7 @@ impl AppView {
                                     .child(sel("routable", if e.enabled { "Routable" } else { "Disabled" }))
                                     .when(e.on_demand, |d| d.child(tag(p, "on-demand")))
                                     .when(e.on_demand && e.idle_stop_mins > 0, |d| {
-                                        d.child(tag(p, format!("idle {}m", e.idle_stop_mins)))
+                                        d.child(tag(p, format!("idle stop {}m", e.idle_stop_mins)))
                                     })
                                     .when(e.autostart, |d| d.child(tag(p, "autostart"))),
                             )
@@ -751,10 +758,12 @@ impl AppView {
                         .bg(p.surface_2)
                         .cursor_pointer()
                         .hover(|s| s.border_color(p.border_strong))
+                        .max_w_full()
+                        .overflow_hidden()
                         .font_family(FONT_MONO)
                         .text_size(px(11.))
                         .text_color(p.muted)
-                        .child(label)
+                        .child(div().min_w_0().truncate().child(label))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             if let Some(f) = this.form.as_ref() {
                                 let state = if target == "bin-chip" { f.binary.clone() } else { f.model.clone() };
@@ -844,14 +853,19 @@ impl AppView {
                         d.child(toggle("sw-ondemand", "Start on demand", "Boot on first request", form.on_demand, cx))
                     }),
             )
-            .when(is_process && form.on_demand, |d| {
+            .when(is_process, |d| {
+                let hint = if form.on_demand {
+                    "minutes without requests, then stop until the next one · empty = never"
+                } else {
+                    "needs Start on demand, so the next request can wake it"
+                };
                 d.child(
                     h_flex()
                         .gap_4()
                         .child(field(
                             "Idle stop",
-                            Some("minutes without requests before stopping · empty = never"),
-                            Input::new(&form.idle_stop).into_any_element(),
+                            Some(hint),
+                            Input::new(&form.idle_stop).disabled(!form.on_demand).into_any_element(),
                         ))
                         .child(div().flex_1()),
                 )

@@ -8,7 +8,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::AppView;
-use crate::config::{AppConfig, EngineConfig, EngineKind};
+use crate::config::{AppConfig, EngineConfig, EngineKind, PathsConfig, expand_home};
+
+/// Suggestions shown per field; a folder full of models must not flood the form.
+const MAX_SUGGESTIONS: usize = 40;
 
 pub struct EngineForm {
     pub editing: Option<String>,
@@ -33,10 +36,12 @@ pub struct EngineForm {
     pub error: Option<String>,
     pub detected_bins: Vec<String>,
     pub detected_models: Vec<(String, String)>,
+    paths: PathsConfig,
     _subs: Vec<Subscription>,
 }
 
-fn which(bin: &str) -> Option<String> {
+/// Looks in the configured executable folders first, then this process's PATH.
+fn which(bin: &str, extra: &[PathBuf]) -> Option<String> {
     if bin.is_empty() {
         return None;
     }
@@ -44,23 +49,23 @@ fn which(bin: &str) -> Option<String> {
         let p = Path::new(bin);
         return p.is_file().then(|| bin.to_string());
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|d| d.join(bin))
-            .find(|p| p.is_file())
-            .map(|p| p.to_string_lossy().into_owned())
-    })
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    extra
+        .iter()
+        .cloned()
+        .chain(std::env::split_paths(&inherited))
+        .map(|d| d.join(bin))
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
-pub fn executable_exists(bin: &str) -> bool {
-    let expanded = match (bin.strip_prefix("~/"), dirs::home_dir()) {
-        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
-        _ => bin.to_string(),
-    };
-    which(&expanded).is_some()
+pub fn executable_exists(bin: &str, paths: &PathsConfig) -> bool {
+    which(&expand_home(bin), &paths.bin_dirs()).is_some()
 }
 
-fn detect_binaries(kind: EngineKind) -> Vec<String> {
+fn detect_binaries(kind: EngineKind, paths: &PathsConfig) -> Vec<String> {
+    let extra = paths.bin_dirs();
+    let which = |bin: &str| which(bin, &extra);
     let home = dirs::home_dir().unwrap_or_default();
     let mut found: Vec<String> = Vec::new();
     let mut push = |p: Option<String>| {
@@ -88,8 +93,56 @@ fn detect_binaries(kind: EngineKind) -> Vec<String> {
     found
 }
 
-fn detect_models(kind: EngineKind) -> Vec<(String, String)> {
+/// Collects paths under `dir` (up to `depth` levels down) that `want` accepts, skipping hidden entries.
+fn scan(dir: &Path, depth: usize, found: &mut Vec<PathBuf>, want: &dyn Fn(&Path) -> bool) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if found.len() >= MAX_SUGGESTIONS {
+            return;
+        }
+        if e.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = e.path();
+        if want(&path) {
+            found.push(path);
+        } else if depth > 0 && path.is_dir() {
+            scan(&path, depth - 1, found, want);
+        }
+    }
+}
+
+/// A loadable GGUF: not a projector, and only the first part of a split model.
+fn is_model_gguf(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    name.ends_with(".gguf") && !name.contains("mmproj") && (!name.contains("-of-") || name.contains("-00001-of-"))
+}
+
+fn detect_models(kind: EngineKind, paths: &PathsConfig) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    let mut found = Vec::new();
+    match kind {
+        EngineKind::LlamaCpp => {
+            for dir in paths.model_dirs() {
+                scan(&dir, 3, &mut found, &|p| p.is_file() && is_model_gguf(p));
+            }
+        }
+        EngineKind::Vllm | EngineKind::Sglang => {
+            for dir in paths.model_dirs() {
+                if dir.join("config.json").is_file() {
+                    found.push(dir.clone());
+                }
+                scan(&dir, 2, &mut found, &|p| p.join("config.json").is_file());
+            }
+        }
+        _ => {}
+    }
+    found.sort();
+    found.dedup();
+    for p in found.into_iter().take(MAX_SUGGESTIONS) {
+        let label = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        out.push((label, p.to_string_lossy().into_owned()));
+    }
     if kind == EngineKind::Strata {
         // Run configs written by `strata launch` setup (overlay profiles are not accepted by serve).
         let dir = dirs::state_dir()
@@ -139,6 +192,7 @@ impl EngineForm {
     pub fn new(
         existing: Option<&EngineConfig>,
         editing: Option<String>,
+        paths: PathsConfig,
         window: &mut Window,
         cx: &mut Context<AppView>,
     ) -> Self {
@@ -206,8 +260,9 @@ impl EngineForm {
             enabled: e.enabled,
             show_advanced: advanced,
             error: None,
-            detected_bins: detect_binaries(e.kind),
-            detected_models: detect_models(e.kind),
+            detected_bins: detect_binaries(e.kind, &paths),
+            detected_models: detect_models(e.kind, &paths),
+            paths,
             _subs: subs,
         }
     }
@@ -227,8 +282,8 @@ impl EngineForm {
             .update(cx, |s, cx| s.set_placeholder(kind.default_health(), window, cx));
         self.args
             .update(cx, |s, cx| s.set_placeholder(args_placeholder(kind), window, cx));
-        self.detected_bins = detect_binaries(kind);
-        self.detected_models = detect_models(kind);
+        self.detected_bins = detect_binaries(kind, &self.paths);
+        self.detected_models = detect_models(kind, &self.paths);
         self.error = None;
     }
 
@@ -299,7 +354,7 @@ impl EngineForm {
             if bin.is_empty() {
                 return Err("Custom engines need an executable".into());
             }
-            if !executable_exists(&bin) {
+            if !executable_exists(&bin, &cfg.paths) {
                 return Err(format!("Executable '{bin}' not found"));
             }
             if e.port != 0 {
@@ -346,8 +401,18 @@ fn args_placeholder(kind: EngineKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{slug, unique_id};
+    use super::{is_model_gguf, slug, unique_id};
     use crate::config::{AppConfig, EngineConfig};
+    use std::path::Path;
+
+    #[test]
+    fn suggests_only_loadable_ggufs() {
+        assert!(is_model_gguf(Path::new("/m/Qwen3-8B-Q4_K_M.gguf")));
+        assert!(is_model_gguf(Path::new("/m/big-00001-of-00003.gguf")));
+        assert!(!is_model_gguf(Path::new("/m/big-00002-of-00003.gguf")));
+        assert!(!is_model_gguf(Path::new("/m/mmproj-model-f16.gguf")));
+        assert!(!is_model_gguf(Path::new("/m/readme.md")));
+    }
 
     #[test]
     fn slugs_and_unique_ids() {

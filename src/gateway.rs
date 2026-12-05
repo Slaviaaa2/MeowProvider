@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, runtime::Handle, task::JoinHandle};
 
 use crate::{
-    config::{EngineConfig, data_dir},
+    config::EngineConfig,
     state::{EngineActivity, EngineStatus, GatewayStatus, RequestState, Shared},
     supervisor::Supervisor,
 };
@@ -536,7 +536,10 @@ async fn handle(
         complete: false,
         error: None,
         finished: false,
-        persist: gw.shared.config.read().gateway.persist_log,
+        persist: {
+            let cfg = gw.shared.config.read();
+            cfg.gateway.persist_log.then(|| cfg.paths.request_log_path())
+        },
         _activity: activity,
     };
     let stream = futures_util::stream::unfold(
@@ -587,7 +590,8 @@ struct Capture {
     complete: bool,
     error: Option<String>,
     finished: bool,
-    persist: bool,
+    /// Request log file, when writing to disk is on.
+    persist: Option<std::path::PathBuf>,
     _activity: EngineActivity,
 }
 
@@ -640,10 +644,8 @@ impl Capture {
             log.errors += 1;
         }
         drop(log);
-        if self.persist {
-            if let Some(r) = record {
-                persist(&r);
-            }
+        if let (Some(path), Some(r)) = (&self.persist, record) {
+            persist(&r, path);
         }
     }
 }
@@ -654,7 +656,7 @@ impl Drop for Capture {
     }
 }
 
-fn persist(r: &crate::state::RequestRecord) {
+fn persist(r: &crate::state::RequestRecord, path: &std::path::Path) {
     let line = json!({
         "id": r.id,
         "time": r.time.to_rfc3339(),
@@ -676,12 +678,10 @@ fn persist(r: &crate::state::RequestRecord) {
         "response_text": r.resp_text,
         "response": r.resp_body,
     });
-    let dir = data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("requests.jsonl"))
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
     {
         let _ = writeln!(f, "{line}");
     }

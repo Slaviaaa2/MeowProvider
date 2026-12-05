@@ -29,11 +29,13 @@ use crate::{
     gpu,
     state::Shared,
     supervisor::Supervisor,
+    version::Build,
 };
 
 pub const UNIT: &str = "meow-provider.service";
 const UNIT_MARKER: &str = "# Managed by MeowProvider";
 const TARGET_PREFIX: &str = "# Target=";
+const BUILD_PREFIX: &str = "# Build=";
 /// Set in the unit so the service knows systemd supervises it.
 const SYSTEMD_ENV: &str = "MEOW_PROVIDER_SYSTEMD";
 
@@ -120,16 +122,25 @@ pub enum Started {
     Detached,
 }
 
+/// Points the systemd unit at this build unless it already runs a newer one. Returns whether
+/// the service is managed by systemd from here.
+fn adopt_this_build() -> bool {
+    let Some(target) = desktop::launch_target() else {
+        return false;
+    };
+    if !systemd_available() {
+        return false;
+    }
+    if let Err(err) = install_unit(&target) {
+        eprintln!("meow-provider: systemd unit not updated: {err}");
+    }
+    true
+}
+
 /// Makes sure a service is running and reachable; blocks up to ~15 s.
 pub fn ensure_running() -> Result<Started, String> {
     let target = desktop::launch_target();
-    let systemd = target.is_some() && systemd_available();
-    if systemd
-        && let Some(target) = &target
-        && let Err(err) = install_unit(target)
-    {
-        eprintln!("meow-provider: systemd unit not updated: {err}");
-    }
+    let systemd = adopt_this_build();
     if reachable() {
         return Ok(Started::AlreadyRunning);
     }
@@ -156,9 +167,11 @@ fn log_hint(started: &Started) -> String {
     }
 }
 
-/// Restarts the service, waiting for the old process (and its engines) to finish.
+/// Restarts the service on the newest build, waiting for the old process (and its engines) to finish.
 pub fn restart(systemd: bool, old_pid: u32) -> Result<Started, String> {
     if systemd {
+        // Install first: restarting before the copy is replaced would bring the old build back.
+        adopt_this_build();
         systemctl(&["restart", UNIT])?;
     } else {
         wait_exit(old_pid, Duration::from_secs(30));
@@ -239,10 +252,11 @@ fn unit_arg(path: &Path) -> String {
     }
 }
 
-pub fn render_unit(target: &Path, exe: &Path) -> String {
+pub fn render_unit(target: &Path, exe: &Path, build: &Build) -> String {
     format!(
         "{UNIT_MARKER}: rewritten on launch to run the newest build.\n\
          {TARGET_PREFIX}{target}\n\
+         {BUILD_PREFIX}{build_time} {build_label}\n\
          [Unit]\n\
          Description=MeowProvider gateway and inference engines\n\
          \n\
@@ -258,6 +272,8 @@ pub fn render_unit(target: &Path, exe: &Path) -> String {
          [Install]\n\
          WantedBy=default.target\n",
         target = target.display(),
+        build_time = build.time,
+        build_label = build.label(),
         exec = unit_arg(exe),
     )
 }
@@ -278,9 +294,12 @@ fn install_binary() -> std::io::Result<PathBuf> {
     Ok(dest)
 }
 
-/// The service process runs a binary that has since been replaced by a newer build.
-pub fn is_outdated(pid: u32) -> bool {
-    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)"))
+/// Build time recorded in a unit we wrote; 0 for units from before builds were stamped.
+fn unit_build_time(unit: &str) -> u64 {
+    unit.lines()
+        .find_map(|l| l.strip_prefix(BUILD_PREFIX))
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0)
 }
 
 /// Adopts this build for the user unit unless it already runs a newer one or was hand-written.
@@ -289,17 +308,14 @@ fn install_unit(target: &Path) -> std::io::Result<()> {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("systemd/user")
         .join(UNIT);
+    let ours = Build::current();
     if let Ok(existing) = fs::read_to_string(&path) {
-        if !existing.starts_with(UNIT_MARKER) {
-            return Ok(());
-        }
-        let current = existing.lines().find_map(|l| l.strip_prefix(TARGET_PREFIX)).map(PathBuf::from);
-        if current.is_some_and(|c| desktop::is_newer_build(&c, target)) {
+        if !existing.starts_with(UNIT_MARKER) || unit_build_time(&existing) > ours.time {
             return Ok(());
         }
     }
     let exe = install_binary()?;
-    if desktop::write_if_changed(&path, render_unit(target, &exe).as_bytes())? {
+    if desktop::write_if_changed(&path, render_unit(target, &exe, &ours).as_bytes())? {
         let _ = systemctl(&["daemon-reload"]);
     }
     Ok(())
@@ -312,35 +328,14 @@ mod tests {
     #[test]
     fn unit_quotes_exec_and_records_target() {
         let target = Path::new("/home/me/Apps/Meow.AppImage");
-        let unit = render_unit(target, Path::new("/home/me/My Data/meow%1/meow-provider"));
+        let build = Build { version: "0.1.0".into(), commit: "abc1234".into(), time: 1_765_000_000 };
+        let unit = render_unit(target, Path::new("/home/me/My Data/meow%1/meow-provider"), &build);
         assert!(unit.starts_with(UNIT_MARKER));
         assert!(unit.contains("# Target=/home/me/Apps/Meow.AppImage\n"));
         assert!(unit.contains("ExecStart=\"/home/me/My Data/meow%%1/meow-provider\" daemon\n"));
-        let plain = render_unit(target, Path::new("/opt/meow/meow-provider"));
+        assert_eq!(unit_build_time(&unit), build.time);
+        assert_eq!(unit_build_time("# Managed by MeowProvider\n[Unit]\n"), 0, "pre-stamp units count as oldest");
+        let plain = render_unit(target, Path::new("/opt/meow/meow-provider"), &build);
         assert!(plain.contains("ExecStart=/opt/meow/meow-provider daemon\n"));
-    }
-
-    #[test]
-    fn notices_a_replaced_binary() {
-        let dir = std::env::temp_dir().join(format!("meow-outdated-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let bin = dir.join("sleeper");
-        fs::copy("/bin/sleep", &bin).unwrap();
-        // A concurrent fork in another test thread can briefly hold the copy open (ETXTBSY).
-        let mut child = (0..20)
-            .find_map(|_| {
-                Command::new(&bin).arg("30").spawn().ok().or_else(|| {
-                    std::thread::sleep(Duration::from_millis(50));
-                    None
-                })
-            })
-            .expect("spawn copied binary");
-        assert!(!is_outdated(child.id()));
-        fs::copy("/bin/sleep", dir.join("next")).unwrap();
-        fs::rename(dir.join("next"), &bin).unwrap();
-        assert!(is_outdated(child.id()));
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,10 @@
 //!
 //! One worker task owns the connection: it applies actions in the order the UI issued them and
 //! keeps the local [`Shared`] mirror in sync, reconnecting whenever the service comes back.
+//!
+//! Updates: on connecting, the worker compares the service's build with its own. An older
+//! service is restarted on this build right away when no engine is running; otherwise the
+//! window offers the update. Restarts bring back the engines that were running before.
 
 use std::{
     sync::Arc,
@@ -19,6 +23,7 @@ use crate::{
     control::{Conn, PROTO, Request, Response, ServiceInfo, SyncCursor, apply_delta},
     service,
     state::{GatewayStatus, Shared},
+    version::{Build, Relation},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -32,6 +37,22 @@ pub struct ServiceState {
     /// A service operation in progress, e.g. "Restarting service…".
     pub busy: Option<&'static str>,
     pub error: Option<String>,
+    /// How the connected service's build relates to this window's.
+    pub relation: Option<Relation>,
+    /// When the service was last switched to this build.
+    pub updated_at: Option<Instant>,
+}
+
+impl ServiceState {
+    /// Config writes are only safe between identical builds.
+    pub fn config_writable(&self) -> bool {
+        self.connected && self.relation == Some(Relation::Same)
+    }
+}
+
+/// This window can install itself as the service (release builds and AppImages, not `cargo run`).
+pub fn can_update() -> bool {
+    crate::desktop::launch_target().is_some()
 }
 
 enum Cmd {
@@ -65,6 +86,8 @@ impl Backend {
             wake: this.wake.clone(),
             conn: None,
             cur: SyncCursor::default(),
+            restore: Vec::new(),
+            auto_update: AutoUpdate::Pending,
         };
         rt.spawn(worker.run(rx));
         this
@@ -149,6 +172,15 @@ impl Backend {
     }
 }
 
+#[derive(PartialEq)]
+enum AutoUpdate {
+    /// Not decided yet for this window.
+    Pending,
+    Due,
+    /// Done, attempted or declined; never retried (a failed update must not loop).
+    Settled,
+}
+
 struct Worker {
     mirror: Arc<Shared>,
     state: Arc<Mutex<ServiceState>>,
@@ -156,6 +188,9 @@ struct Worker {
     wake: Arc<Notify>,
     conn: Option<Conn>,
     cur: SyncCursor,
+    /// Engines to start again once a restarted service has synced.
+    restore: Vec<String>,
+    auto_update: AutoUpdate,
 }
 
 impl Worker {
@@ -180,14 +215,16 @@ impl Worker {
         let Ok(mut conn) = Conn::connect(&service::socket_path()).await else {
             return self.disconnect();
         };
-        match conn.call(&Request::Hello).await {
+        match conn.call(&Request::Hello { build: Some(Build::current()) }).await {
             Ok(Response::Hello(info)) => {
                 let compatible = info.proto == PROTO;
+                let relation = info.build.relation_to(&Build::current());
                 self.update(|s| {
                     s.connected = compatible;
                     s.error = (!compatible).then(|| {
                         format!("The running service is an incompatible build ({}) — restart it", info.version)
                     });
+                    s.relation = Some(relation);
                     s.info = Some(info);
                     s.since = Some(Instant::now());
                 });
@@ -228,6 +265,7 @@ impl Worker {
                 apply_delta(&self.mirror, &mut self.cur, *delta);
                 if !self.state.lock().synced {
                     self.update(|s| s.synced = true);
+                    self.after_first_sync().await;
                 }
             }
             Some(Response::Error { message }) => self.update(|s| s.error = Some(message)),
@@ -235,14 +273,58 @@ impl Worker {
         }
     }
 
+    fn active_engines(&self) -> Vec<String> {
+        self.mirror
+            .engines
+            .lock()
+            .iter()
+            .filter(|(_, rt)| rt.status.is_active() && rt.status != crate::state::EngineStatus::Stopping)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Restores engines after a restart and decides whether to update an older service.
+    async fn after_first_sync(&mut self) {
+        for id in std::mem::take(&mut self.restore) {
+            if !self.mirror.engine_status(&id).is_active() {
+                let _ = self.call(&Request::Start { id }).await;
+            }
+        }
+        if self.auto_update == AutoUpdate::Pending {
+            let older = self.state.lock().relation == Some(Relation::ServiceOlder);
+            self.auto_update = if older && can_update() && self.active_engines().is_empty() {
+                AutoUpdate::Due
+            } else {
+                AutoUpdate::Settled
+            };
+        }
+    }
+
     async fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Rpc(req) => {
-                if !self.state.lock().connected {
+                let state = self.state();
+                if !state.connected {
                     return self.update(|s| s.error = Some("The service is not running".into()));
                 }
+                let set_config = matches!(req, Request::SetConfig { .. });
+                if set_config && !state.config_writable() {
+                    // Older services would drop settings they do not know; the mirror reloads.
+                    self.cur.config_rev = 0;
+                    return self.update(|s| {
+                        s.error = Some(
+                            "Not saved: the service runs a different build. Update it first (banner above or Settings → Service)."
+                                .into(),
+                        )
+                    });
+                }
                 match self.call(&req).await {
-                    Some(Response::Error { message }) => self.update(|s| s.error = Some(message)),
+                    Some(Response::Error { message }) => {
+                        if set_config {
+                            self.cur.config_rev = 0;
+                        }
+                        self.update(|s| s.error = Some(message))
+                    }
                     Some(_) => self.update(|s| s.error = None),
                     None => {}
                 }
@@ -269,15 +351,27 @@ impl Worker {
                 let Some(info) = self.state.lock().info.clone() else {
                     return Box::pin(self.handle(Cmd::StartService)).await;
                 };
-                self.update(|s| s.busy = Some("Restarting service…"));
+                let updating = self.state.lock().relation == Some(Relation::ServiceOlder) && can_update();
+                self.update(|s| s.busy = Some(if updating { "Updating service…" } else { "Restarting service…" }));
+                self.restore = self.active_engines();
                 if !info.systemd {
                     let _ = self.call(&Request::Shutdown).await;
                 }
                 self.disconnect();
-                let res = tokio::task::spawn_blocking(move || service::restart(info.systemd, info.pid)).await;
-                self.finish(res.map_err(|e| e.to_string()).and_then(|r| r.map(|_| ())));
+                let res = tokio::task::spawn_blocking(move || service::restart(info.systemd, info.pid))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map(|_| ()));
+                if updating && res.is_ok() {
+                    self.update(|s| s.updated_at = Some(Instant::now()));
+                }
+                self.finish(res);
             }
         }
+    }
+
+    fn state(&self) -> ServiceState {
+        self.state.lock().clone()
     }
 
     fn finish(&self, res: Result<(), String>) {
@@ -299,6 +393,11 @@ impl Worker {
                 self.handle(cmd).await;
             }
             self.sync().await;
+            if self.auto_update == AutoUpdate::Due {
+                self.auto_update = AutoUpdate::Settled;
+                self.handle(Cmd::RestartService).await;
+                continue;
+            }
 
             let idle = if self.conn.is_some() { 150 } else { 1000 };
             tokio::select! {
